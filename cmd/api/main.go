@@ -15,6 +15,8 @@ import (
 	"kantorAI/internal/config"
 	"kantorAI/internal/delivery/http/handler"
 	"kantorAI/internal/delivery/http/router"
+	"kantorAI/internal/infrastructure/database"
+	"kantorAI/internal/migration"
 	"kantorAI/internal/repository"
 	"kantorAI/internal/service"
 )
@@ -23,8 +25,29 @@ func main() {
 	cfg := config.Load()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// Repository: daftarkan dependency yang ingin dicek di sini, mis. {"database": db}
-	healthRepo := repository.NewHealthRepository(map[string]repository.Pinger{})
+	// Database (PostgreSQL via database/sql + pgx)
+	db, err := database.NewPostgres(context.Background(), cfg.DB)
+	if err != nil {
+		log.Error("connect database", "error", err)
+		os.Exit(1)
+	}
+	defer db.Close()
+	log.Info("database connected", "host", cfg.DB.Host, "db", cfg.DB.Name)
+
+	// Migrasi otomatis (opsional, DB_AUTO_MIGRATE=true). Di production lebih baik pakai cmd/migrate.
+	if cfg.DB.AutoMigrate {
+		if err := migration.Run(db); err != nil {
+			log.Error("auto migrate", "error", err)
+			os.Exit(1)
+		}
+		log.Info("auto migrate completed")
+	}
+
+	// Repository: semua dependency yang dicek oleh endpoint health
+	healthRepo := repository.NewHealthRepository(map[string]repository.Pinger{
+		"database": db,
+	})
+	// txManager := repository.NewTxManager(db) // dipakai service yang butuh transaksi (domain.Transactor)
 
 	// Service
 	healthSvc := service.NewHealthService(healthRepo, cfg.AppName, cfg.AppVersion, cfg.HealthCheckTimeout)
@@ -44,19 +67,23 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	serverErr := make(chan error, 1)
 	go func() {
 		log.Info("server started", "addr", srv.Addr, "env", cfg.AppEnv)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("server error", "error", err)
-			os.Exit(1)
+			serverErr <- err
 		}
 	}()
 
 	// Graceful shutdown
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-	log.Info("shutting down server")
+	select {
+	case <-quit:
+		log.Info("shutting down server")
+	case err := <-serverErr:
+		log.Error("server error", "error", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
